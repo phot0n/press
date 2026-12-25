@@ -104,9 +104,16 @@ class AppPatch(Document):
 			)
 
 	def validate_bench(self):
-		if frappe.get_value("Bench", self.bench, "status") == "Active":
-			return
-		frappe.throw(f"Bench {self.bench} is not Active, patch cannot be applied")
+		bench = frappe.db.get_value("Bench", self.bench, ["status", "group"], as_dict=True) or frappe._dict()
+		if bench.status != "Active":
+			frappe.throw(f"Bench {self.bench} is not Active, patch cannot be applied")
+		if bench.group != self.group or frappe.db.get_value("Release Group", self.group, "team") != self.team:
+			frappe.throw(
+				f"Bench {self.bench} belongs to another bench group or team."
+				" Select a bench of the bench group of the patch's team."
+			)
+		if not frappe.db.exists("Bench App", {"parent": self.bench, "app": self.app}):
+			frappe.throw(f"App {self.app} is not on bench {self.bench}. Select an app of this bench.")
 
 	def before_insert(self):
 		patches = frappe.get_all(
@@ -253,7 +260,11 @@ def get_benches(release_group: str, patch_config: PatchConfig) -> list[str]:
 	patch_latest_deploy = patch_config.get("patch_latest_deploy")
 
 	if not patch_all_benches and not patch_latest_deploy:
-		return [patch_config["patch_bench"]]
+		bench = patch_config.get("patch_bench")
+		active_bench_of_group = {"name": bench, "group": release_group, "status": "Active"}
+		if not isinstance(bench, str) or not frappe.db.exists("Bench", active_bench_of_group):
+			frappe.throw("Select an active bench of this bench group to patch.")
+		return [bench]
 
 	if patch_latest_deploy:
 		latest_deploy_candidate = frappe.db.get_value(

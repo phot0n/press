@@ -12,6 +12,7 @@ from press.api.bench import apply_patch
 from press.api.client import run_doc_method
 from press.api.tests.test_client import sign_in_as
 from press.press.doctype.agent_job.agent_job import AgentJob
+from press.press.doctype.app.test_app import create_test_app
 from press.press.doctype.app_patch.app_patch import AppPatch, validate_patch
 from press.press.doctype.site.test_site import create_test_bench
 from press.press.doctype.team.test_team import create_test_press_admin_team
@@ -274,6 +275,56 @@ class TestAppPatchTarget(FrappeTestCase):
 
 		patch_app.assert_not_called()
 
+	def test_dashboard_applies_a_patch_to_a_bench_of_the_bench_group(self):
+		with patch.object(Agent, "patch_app") as patch_app:
+			patches = self._apply_from_dashboard(patch_bench=self.bench.name)
+
+		self.assertEqual(frappe.db.get_value("App Patch", patches[0], "bench"), self.bench.name)
+		patch_app.assert_called_once()
+
+	def test_dashboard_cannot_patch_a_bench_of_another_team(self):
+		with (
+			patch.object(Agent, "patch_app") as patch_app,
+			self.assertRaisesRegex(frappe.ValidationError, "Select an active bench of this bench group"),
+		):
+			self._apply_from_dashboard(patch_bench=self.other_bench.name)
+
+		patch_app.assert_not_called()
+		self.assertFalse(frappe.db.exists("App Patch", {"bench": self.other_bench.name}))
+
+	def test_patch_of_one_team_on_a_bench_of_another_team_is_refused(self):
+		with (
+			patch.object(Agent, "patch_app") as patch_app,
+			self.assertRaisesRegex(frappe.ValidationError, ANOTHER_TEAM),
+		):
+			self._new_patch(bench=self.other_bench.name).insert()
+
+		patch_app.assert_not_called()
+
+	def test_patch_saved_for_a_bench_of_another_team_is_not_applied_or_reverted(self):
+		with patch.object(Agent, "patch_app"):
+			app_patch = self._new_patch().insert()
+		frappe.db.set_value(
+			"App Patch", app_patch.name, {"bench": self.other_bench.name, "group": self.other_bench.group}
+		)
+		app_patch.reload()
+
+		with patch.object(Agent, "patch_app") as patch_app:
+			for action in (app_patch.apply_patch, app_patch.revert_patch):
+				with (
+					self.subTest(action=action.__name__),
+					self.assertRaisesRegex(frappe.ValidationError, ANOTHER_TEAM),
+				):
+					action()
+
+		patch_app.assert_not_called()
+
+	def test_patch_for_an_app_that_is_not_on_the_bench_is_refused(self):
+		other_app = create_test_app("erpnext", "ERPNext")
+
+		with self.assertRaisesRegex(frappe.ValidationError, "App erpnext is not on bench"):
+			self._new_patch(app=other_app.name).insert()
+
 	def test_patch_of_an_app_with_a_name_that_is_not_plain_is_not_applied_or_reverted(self):
 		with patch.object(Agent, "patch_app"):
 			app_patch = self._new_patch().insert()
@@ -287,5 +338,26 @@ class TestAppPatchTarget(FrappeTestCase):
 						self.assertRaisesRegex(frappe.ValidationError, NOT_AN_APP_NAME),
 					):
 						action()
+
+		patch_app.assert_not_called()
+
+	def test_team_applies_and_reverts_its_own_patch_from_the_dashboard(self):
+		with patch.object(Agent, "patch_app") as patch_app:
+			app_patch = self._new_patch().insert()
+			self._run_from_dashboard(self.team, app_patch, "revert_patch")
+			self._run_from_dashboard(self.team, app_patch, "apply_patch")
+
+		self.assertEqual([call.args[1]["revert"] for call in patch_app.call_args_list], [False, True, False])
+
+	def test_team_cannot_apply_or_revert_a_patch_of_another_team_from_the_dashboard(self):
+		with patch.object(Agent, "patch_app") as patch_app:
+			app_patch = self._new_patch().insert()
+			patch_app.reset_mock()
+			for method in ("apply_patch", "revert_patch"):
+				with (
+					self.subTest(method=method),
+					self.assertRaisesRegex(frappe.PermissionError, "Not permitted"),
+				):
+					self._run_from_dashboard(self.other_team, app_patch, method)
 
 		patch_app.assert_not_called()
