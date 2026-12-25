@@ -21,6 +21,10 @@ from press.utils.external_url import fetch_public_url
 HUNK_HEADER = re.compile(r"^@@ -\d+(,\d+)? \+\d+(,\d+)? @@", re.MULTILINE)
 FILE_HEADER = re.compile(r"^(diff --git |--- |\+\+\+ )", re.MULTILINE)
 BINARY_PATCH = re.compile(r"^GIT binary patch$", re.MULTILINE)
+# The bench saves the patch under this name and passes it to `git apply`. 140 characters fit the field.
+FILENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._:+@,=%~-]{0,133}\.patch")
+# The bench keeps an app's patches in a folder of the app's name, and applies them in the app's folder
+APP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 
 
 class PatchConfig(TypedDict):
@@ -80,7 +84,24 @@ class AppPatch(Document):
 	]
 
 	def validate(self):
+		self.validate_filename()
+		self.validate_app()
 		self.validate_bench()
+
+	def validate_filename(self):
+		if not isinstance(self.filename, str) or not FILENAME.fullmatch(self.filename):
+			frappe.throw(
+				"This is not a patch file name. Use only letters, numbers and the characters"
+				" . _ - : + @ , = % ~ with no spaces, start with a letter, number or underscore,"
+				" and end the name with .patch"
+			)
+
+	def validate_app(self):
+		if not isinstance(self.app, str) or not APP_NAME.fullmatch(self.app):
+			frappe.throw(
+				"A patch cannot be applied to an app of this name. An app name has only letters, numbers"
+				" and the characters . _ -"
+			)
 
 	def validate_bench(self):
 		if frappe.get_value("Bench", self.bench, "status") == "Active":
@@ -124,6 +145,8 @@ class AppPatch(Document):
 		self.delete()
 
 	def patch_app(self, revert: bool):
+		# A patch made before these rules existed was never checked
+		self.validate()
 		server = frappe.db.get_value("Bench", self.bench, "server")
 		data = dict(
 			patch=self.patch,

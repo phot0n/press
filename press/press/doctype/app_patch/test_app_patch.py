@@ -7,8 +7,14 @@ from unittest.mock import Mock, patch
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
+from press.agent import Agent
+from press.api.bench import apply_patch
+from press.api.client import run_doc_method
+from press.api.tests.test_client import sign_in_as
+from press.press.doctype.agent_job.agent_job import AgentJob
 from press.press.doctype.app_patch.app_patch import AppPatch, validate_patch
 from press.press.doctype.site.test_site import create_test_bench
+from press.press.doctype.team.test_team import create_test_press_admin_team
 
 GIT_DIFF = """diff --git a/erpnext/hooks.py b/erpnext/hooks.py
 index 1234567..89abcde 100644
@@ -158,3 +164,128 @@ class TestProcessPatchApp(FrappeTestCase):
 		app_patch = self._create_patch_in_process()
 
 		self.assertEqual(self._process(app_patch, "Delivery Failure", revert=True), "Applied")
+
+
+NOT_A_FILE_NAME = "This is not a patch file name"
+NOT_AN_APP_NAME = "A patch cannot be applied to an app of this name"
+ANOTHER_TEAM = "belongs to another bench group or team"
+
+
+@patch.object(AgentJob, "enqueue_http_request", new=Mock())
+class TestAppPatchTarget(FrappeTestCase):
+	"""A patch reaches the agent only with a plain file name, and only for a bench of its own team."""
+
+	def setUp(self):
+		super().setUp()
+		self.team = create_test_press_admin_team()
+		self.bench = create_test_bench(user=self.team.user)
+		self.app = frappe.db.get_value("Deploy Candidate App", {"parent": self.bench.candidate}, "app")
+		self.other_team = create_test_press_admin_team()
+		self.other_bench = create_test_bench(user=self.other_team.user)
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def _new_patch(self, **values) -> AppPatch:
+		release = frappe.db.get_value("Bench App", {"parent": self.bench.name, "app": self.app}, "release")
+		patch_values = {
+			"doctype": "App Patch",
+			"bench": self.bench.name,
+			"group": self.bench.group,
+			"app": self.app,
+			"app_release": release,
+			"team": self.team.name,
+			"patch": GIT_DIFF,
+			"filename": "fix.patch",
+		}
+		return frappe.get_doc({**patch_values, **values})
+
+	def _apply_from_dashboard(self, **patch_config) -> list[str]:
+		sign_in_as(self.team)
+		patch_config = {"patch": GIT_DIFF, "filename": "fix.patch", **patch_config}
+		return apply_patch(release_group=self.bench.group, app=self.app, patch_config=patch_config)
+
+	def _run_from_dashboard(self, team, app_patch: AppPatch, method: str):
+		sign_in_as(team)
+		frappe.local.request = frappe._dict(method="POST", headers={})
+		try:
+			run_doc_method(dt="App Patch", dn=str(app_patch.name), method=method)
+		finally:
+			del frappe.local.request
+
+	def test_patch_with_a_plain_file_name_is_sent_to_the_agent(self):
+		filenames = (
+			"12345.patch",
+			"0001-Fix-the-thing.patch",
+			"my_fix.v2.patch",
+			"develop...fix-branch.patch",
+			"develop...someuser:fix-branch.patch",
+			"fix+v2.patch",
+		)
+		for filename in filenames:
+			with self.subTest(filename=filename), patch.object(Agent, "patch_app") as patch_app:
+				self._new_patch(filename=filename, patch=f"{GIT_DIFF}# {filename}\n").insert()
+
+				self.assertEqual(patch_app.call_args.args[1]["filename"], filename)
+
+	def test_file_name_that_is_not_a_plain_patch_name_is_refused(self):
+		filenames = (
+			"..",
+			"../x.patch",
+			"a/b.patch",
+			"/tmp/fix.patch",
+			"x;id.patch",
+			"fix.patch; id",
+			"$(id).patch",
+			"`id`.patch",
+			"x y.patch",
+			"x'y.patch",
+			"fïx.patch",
+			".fix.patch",
+			"-R.patch",
+			"fix.patch\n",
+			"fix.diff",
+			"a" * 135 + ".patch",
+		)
+		with patch.object(Agent, "patch_app") as patch_app:
+			for filename in filenames:
+				with (
+					self.subTest(filename=filename),
+					self.assertRaisesRegex(frappe.ValidationError, NOT_A_FILE_NAME),
+				):
+					self._new_patch(filename=filename).insert()
+
+		patch_app.assert_not_called()
+
+	def test_patch_saved_with_another_file_name_is_not_applied_or_reverted(self):
+		with patch.object(Agent, "patch_app"):
+			app_patch = self._new_patch().insert()
+		frappe.db.set_value("App Patch", app_patch.name, "filename", "fix.patch; id")
+		app_patch.reload()
+
+		with patch.object(Agent, "patch_app") as patch_app:
+			for action in (app_patch.apply_patch, app_patch.revert_patch):
+				with (
+					self.subTest(action=action.__name__),
+					self.assertRaisesRegex(frappe.ValidationError, NOT_A_FILE_NAME),
+				):
+					action()
+
+		patch_app.assert_not_called()
+
+	def test_patch_of_an_app_with_a_name_that_is_not_plain_is_not_applied_or_reverted(self):
+		with patch.object(Agent, "patch_app"):
+			app_patch = self._new_patch().insert()
+
+		with patch.object(Agent, "patch_app") as patch_app:
+			for app in ("frappe; id", "$(id)", "../frappe", "frappe/..", ".frappe", "-frappe", "frappe\n"):
+				app_patch.app = app
+				for action in (app_patch.apply_patch, app_patch.revert_patch):
+					with (
+						self.subTest(app=app, action=action.__name__),
+						self.assertRaisesRegex(frappe.ValidationError, NOT_AN_APP_NAME),
+					):
+						action()
+
+		patch_app.assert_not_called()
