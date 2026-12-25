@@ -55,6 +55,20 @@ def check_log_name(log: str) -> str:
 	return log
 
 
+# A table or column name goes into SQL on the agent: `tabSales Invoice`, `__Auth`, at most 64 characters
+SQL_NAME = re.compile(r"\w[\w -]{0,63}")
+
+
+def check_sql_names(names: list[str]) -> list[str]:
+	if not isinstance(names, list) or not all(isinstance(n, str) and SQL_NAME.fullmatch(n) for n in names):
+		frappe.throw(
+			"This is not a table or column name. Use only letters, numbers, spaces, underscores and"
+			" hyphens, up to 64 characters.",
+			frappe.ValidationError,
+		)
+	return names
+
+
 class Agent:
 	if TYPE_CHECKING:
 		from typing import Optional
@@ -274,7 +288,7 @@ class Agent:
 		return self.create_agent_job(
 			"Optimize Tables",
 			f"benches/{site.bench}/sites/{site.name}/optimize",
-			data={"tables": tables},
+			data={"tables": check_sql_names([] if tables is None else tables)},
 			bench=site.bench,
 			site=site.name,
 		)
@@ -1331,6 +1345,7 @@ Response: {reason or getattr(result, "text", "Unknown")}
 
 	def describe_database_table(self, site, doctype, columns):
 		data = {"doctype": doctype, "columns": list(columns)}
+		check_sql_names([doctype, *data["columns"]])
 		return self.post(
 			f"benches/{site.bench}/sites/{site.name}/describe-database-table",
 			data=data,
@@ -1338,6 +1353,7 @@ Response: {reason or getattr(result, "text", "Unknown")}
 
 	def add_database_index(self, site, doctype, columns):
 		data = {"doctype": doctype, "columns": list(columns)}
+		check_sql_names([doctype, *data["columns"]])
 		return self.create_agent_job(
 			"Add Database Index",
 			f"benches/{site.bench}/sites/{site.name}/add-database-index",
